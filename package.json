@@ -1,16 +1,27 @@
 {
   "name": "p2pshare",
-  "version": "0.1.0",
-  "description": "Share files directly between computers, with no central server.",
+  "version": "0.2.0",
+  "description": "Share files directly between browsers, anywhere in the world, with no central file server.",
   "private": true,
   "type": "module",
   "bin": {
-    "p2pshare": "src/cli.js"
+    "p2pshare": "cli/src/cli.js"
   },
   "scripts": {
-    "test": "node --test test/p2p.test.js"
+    "tracker": "node tracker/server.js",
+    "test": "node --test test/core.test.js test/tracker.test.js test/cli.test.js",
+    "test:e2e": "node --test test/e2e.test.js",
+    "icons": "node scripts/make-icons.js",
+    "vendor": "node scripts/vendor.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@noble/hashes": "^2.4.0",
+    "playwright": "^1.65.1"
   }
 }

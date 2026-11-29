@@ -7,13 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import crypto from 'node:crypto';
-import { Store } from '../src/store.js';
-import { createManifest, checkManifest, manifestId } from '../src/manifest.js';
-import { canonicalJson, sign } from '../src/crypto.js';
-import { startServer } from '../src/server.js';
-import { Connection } from '../src/protocol.js';
-import { download } from '../src/downloader.js';
-import { safeFileName, fileRisk } from '../src/safety.js';
+import { Store } from '../cli/src/store.js';
+import { createManifest, checkManifest, manifestId } from '../cli/src/manifest.js';
+import { canonicalJson, sign } from '../cli/src/crypto.js';
+import { startServer } from '../cli/src/server.js';
+import { Connection } from '../cli/src/protocol.js';
+import { download } from '../cli/src/downloader.js';
+import { safeFileName, fileRisk } from '../cli/src/safety.js';
 
 const CHUNK = 64 * 1024; // small chunks, so small test files still have many chunks
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'p2pshare-test-'));
