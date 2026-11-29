@@ -1,0 +1,16 @@
+{
+  "name": "p2pshare",
+  "version": "0.1.0",
+  "description": "Share files directly between computers, with no central server.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "p2pshare": "src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test test/p2p.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

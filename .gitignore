@@ -1,0 +1,4 @@
+node_modules/
+# Test peers created with --data demo\... (they contain private keys)
+demo/
+*.p2pshare-part
