@@ -9,8 +9,8 @@ import { encoder, decoder, concatBytes } from './bytes.js';
 
 const FRAGMENT_SIZE = 64 * 1024;
 const MAX_MESSAGE = 16 * 1024 * 1024; // protection: refuse messages bigger than 16 MB
-const HIGH_WATER = 4 * 1024 * 1024; // pause sending while this much data is still waiting to go out
-const LOW_WATER = 1024 * 1024;
+const HIGH_WATER = 1024 * 1024; // pause sending while this much data is still waiting to go out
+const LOW_WATER = 256 * 1024; // (measured in Chrome: a small buffer is faster than a big one)
 
 export class Channel {
   #transport;

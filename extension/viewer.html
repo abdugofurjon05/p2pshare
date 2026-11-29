@@ -1,0 +1,23 @@
+<!doctype html>
+<!--
+  The viewer plays videos and music and shows pictures that came from other peers.
+  It is a "sandbox" page (see manifest.json): it has its own private origin, so even a harmful file
+  could not reach your files, your keys or the extension. It only receives one file and shows it.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>p2pshare viewer</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; color: #ccc; font-family: system-ui, sans-serif; }
+    #stage { height: 100%; display: grid; place-items: center; }
+    video, img { max-width: 100%; max-height: 100%; }
+    audio { width: min(90%, 480px); }
+    .note { padding: 16px; text-align: center; }
+  </style>
+</head>
+<body>
+  <main id="stage"><p class="note">Loading…</p></main>
+  <script src="viewer.js"></script>
+</body>
+</html>

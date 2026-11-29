@@ -2,23 +2,26 @@
 //  - it stays connected to the tracker(s), the "phone book" that helps peers find each other
 //  - it connects directly to other peers with WebRTC (net/peer-network.js)
 //  - it shares your files, and downloads files from the closest, fastest peers
+//  - while it downloads a file, it already shares the pieces it has (like BitTorrent)
 // The popup and the big page only show what the engine reports, and send it commands.
 import { DEFAULT_TRACKERS, ICE_SERVERS, MAX_UPLOAD_PEERS } from './config.js';
-import { serve, download } from './lib/swarm.js';
+import { serve, download, bitfieldOf } from './lib/swarm.js';
 import { createManifest } from './lib/manifest.js';
 import { createIdentity } from './lib/crypto.js';
 import { myRegion, regionDistance, describeRegion, validRegion } from './lib/region.js';
-import { safeFileName, fileRisk, fileKind, printable } from './lib/safety.js';
+import { safeFileName, fileRisk, fileKind, mediaType, printable } from './lib/safety.js';
+import { findFileId } from './lib/links.js';
 import { isHex, randomHex } from './lib/bytes.js';
 import { TrackerClient } from './net/tracker-client.js';
 import { PeerNetwork } from './net/peer-network.js';
 import { openStorage } from './storage.js';
 
-const bus = new BroadcastChannel('p2pshare'); // talks to the popup and the big page
+const bus = new BroadcastChannel('p2pshare'); // talks to the popup, the big page and the background
 const region = myRegion();
 const files = new Map(); // fileId -> saved record
 const live = new Map(); // fileId (or import id) -> progress information that is not saved
 const downloads = new Map(); // fileId -> { controller, done }
+const haves = new Map(); // fileId -> Set of the pieces we have of a file we are still downloading
 let storage;
 let identity;
 let settings;
@@ -26,13 +29,26 @@ let trusted;
 let blocked;
 let trackers = [];
 
-// What we offer to other peers: only complete files.
+// What we offer to other peers: complete files, and the pieces we already have of files we are
+// still downloading. Never files with sharing turned off, or paused downloads.
 const library = {
   async get(fileId) {
     const record = files.get(fileId);
-    return record?.status === 'complete' ? record : null;
+    if (!record?.manifest || record.sharing === false) return null;
+    if (record.status === 'complete') return record;
+    if (record.status === 'downloading' && haves.get(fileId)?.size > 0) return record;
+    return null;
   },
-  readPiece: (fileId, index) => storage.pieces(files.get(fileId).dir).readPiece(index),
+  async have(fileId) {
+    const record = files.get(fileId);
+    if (record.status === 'complete') return null; // all of them
+    return bitfieldOf(haves.get(fileId) ?? [], record.manifest.pieces.length);
+  },
+  async readPiece(fileId, index) {
+    const record = files.get(fileId);
+    if (record.status !== 'complete' && !haves.get(fileId)?.has(index)) return null; // not downloaded yet
+    return storage.pieces(record.dir).readPiece(index);
+  },
   sent(fileId, bytes) {
     const record = files.get(fileId);
     if (!record) return;
@@ -58,12 +74,13 @@ async function init() {
     identity = await createIdentity();
     await storage.set('identity', identity);
   }
-  settings = { trackers: DEFAULT_TRACKERS, ...(await storage.get('settings')) };
+  settings = { trackers: DEFAULT_TRACKERS, notify: true, ...(await storage.get('settings')) };
   trusted = (await storage.get('trusted')) ?? {};
   blocked = { files: {}, publishers: {}, ...(await storage.get('blocked')) };
   for (const record of await storage.files()) files.set(record.fileId, record);
   connectTrackers();
   // Downloads that were interrupted (for example, the browser was closed) continue by themselves.
+  // Paused downloads stay paused.
   for (const record of files.values()) {
     if (record.status === 'downloading') startDownload(record.fileId).catch(() => {});
   }
@@ -76,8 +93,17 @@ const commands = {
   state: () => snapshot(),
   share: ({ file }) => shareFile(file),
   download: ({ fileId }) => startDownload(parseFileId(fileId)),
+  pause: ({ fileId }) => pauseDownload(fileId),
   remove: ({ fileId }) => removeFile(fileId),
   save: ({ fileId }) => prepareSave(fileId),
+  media: ({ fileId }) => prepareMedia(fileId),
+  async sharing({ fileId, sharing }) {
+    const record = files.get(fileId);
+    if (!record) throw new Error('that file is not in your list');
+    record.sharing = Boolean(sharing);
+    await storage.saveFile(record);
+    announce();
+  },
   async trust({ publisherId, name }) {
     if (!isHex(publisherId, 64)) throw new Error('that is not a publisher ID');
     trusted[publisherId] = printable(name, 40).trim() || 'Trusted publisher';
@@ -110,6 +136,10 @@ const commands = {
     await storage.set('settings', settings);
     connectTrackers();
   },
+  async preferences({ notify }) {
+    settings.notify = Boolean(notify);
+    await storage.set('settings', settings);
+  },
 };
 
 bus.addEventListener('message', async ({ data }) => {
@@ -125,16 +155,20 @@ bus.addEventListener('message', async ({ data }) => {
   changed();
 });
 
-// Accepts "p2pshare:<id>", a web address that contains the ID, or just the ID.
 function parseFileId(text) {
-  const match = /[0-9a-f]{64}/i.exec(String(text ?? ''));
-  if (!match) throw new Error('That is not a p2pshare link. It should look like p2pshare:3fa29c… (64 characters)');
-  return match[0].toLowerCase();
+  const fileId = findFileId(text);
+  if (!fileId) throw new Error('That is not a p2pshare link. It should look like p2pshare:3fa29c… (64 characters)');
+  return fileId;
 }
 
 function friendlyError(err) {
   if (err?.name === 'QuotaExceededError') return 'There is not enough free disk space. Free some space, then try again.';
   return err?.message ?? String(err);
+}
+
+// Messages for the background service worker: the number on the toolbar icon, and notifications.
+function tellBackground(message) {
+  chrome.runtime.sendMessage({ to: 'background', ...message }).catch(() => {});
 }
 
 // ---------------------------------------------------------------- sharing
@@ -194,7 +228,7 @@ async function startDownload(fileId) {
   const done = download({
     fileId,
     findPeers: () => findPeers(fileId),
-    storage: storage.pieces(record.dir),
+    storage: trackedPieces(record),
     isBlockedPublisher: (id) => Object.hasOwn(blocked.publishers, id),
     signal: controller.signal,
     rounds: Infinity, // keep trying until it works or you cancel, like other file-sharing apps
@@ -204,7 +238,10 @@ async function startDownload(fileId) {
     .then(async ({ manifest, signature }) => {
       Object.assign(record, { manifest, signature, status: 'complete' });
       await storage.saveFile(record);
-      announce(); // now we share it too
+      announce(); // now we share the whole file
+      if (settings.notify) {
+        tellBackground({ cmd: 'notify', title: 'Download finished', text: `${safeFileName(manifest.name)} is ready. Open p2pshare to play or save it.` });
+      }
     })
     .catch(async (err) => {
       if (err.code === 'cancelled' || files.get(fileId) !== record) return;
@@ -215,12 +252,34 @@ async function startDownload(fileId) {
     })
     .finally(() => {
       downloads.delete(fileId);
+      haves.delete(fileId);
       live.delete(fileId);
+      announce();
       changed();
     });
   downloads.set(fileId, { controller, done });
   changed();
   return { started: true };
+}
+
+// The download's storage, plus a list of the pieces we have, so we can share them right away.
+function trackedPieces(record) {
+  const pieces = storage.pieces(record.dir);
+  const have = new Set();
+  haves.set(record.fileId, have);
+  return {
+    async hasPiece(index) {
+      const yes = await pieces.hasPiece(index);
+      if (yes) have.add(index);
+      return yes;
+    },
+    async putPiece(index, data) {
+      await pieces.putPiece(index, data);
+      have.add(index);
+      if (have.size === 1) announce(); // our first piece: tell the tracker we can help others now
+    },
+    readPiece: (index) => pieces.readPiece(index),
+  };
 }
 
 function onDownloadEvent(record, info, measureSpeed, event) {
@@ -231,6 +290,7 @@ function onDownloadEvent(record, info, measureSpeed, event) {
     case 'found':
       Object.assign(record, { manifest: event.manifest, signature: event.signature });
       storage.saveFile(record).catch(() => {}); // now the name is known, and a restart can continue
+      announce();
       break;
     case 'peers':
       info.phase = 'downloading';
@@ -259,6 +319,20 @@ function onDownloadEvent(record, info, measureSpeed, event) {
   changed();
 }
 
+async function pauseDownload(fileId) {
+  const record = files.get(fileId);
+  if (record?.status !== 'downloading') return;
+  const progress = live.get(fileId)?.progress;
+  record.status = 'paused';
+  record.pausedProgress = progress ? progress.bytes / Math.max(progress.size, 1) : (record.pausedProgress ?? 0);
+  const job = downloads.get(fileId);
+  if (job) {
+    job.controller.abort();
+    await job.done;
+  }
+  await storage.saveFile(record);
+}
+
 async function removeFile(fileId) {
   const job = downloads.get(fileId);
   const record = files.get(fileId);
@@ -279,6 +353,17 @@ async function prepareSave(fileId) {
   setTimeout(() => URL.revokeObjectURL(url), 60 * 60_000);
   // Chrome's own download protection checks the file too, and Windows scans it with your antivirus.
   return { url, filename: `p2pshare/${safeFileName(record.manifest.name)}` };
+}
+
+// A video, song or picture, to play inside p2pshare (in a sandbox, see viewer.html).
+async function prepareMedia(fileId) {
+  const record = files.get(fileId);
+  if (record?.status !== 'complete') throw new Error('this file is not ready yet');
+  const name = safeFileName(record.manifest.name);
+  const type = mediaType(name);
+  if (!type) throw new Error('this kind of file cannot be played here. Save it and open it on your computer.');
+  const blob = await storage.pieces(record.dir).blob(record.manifest.pieces.length, type);
+  return { blob, type, name };
 }
 
 function speedMeter() {
@@ -321,7 +406,12 @@ function connectTrackers() {
 }
 
 function sharedFileIds() {
-  return [...files.values()].filter((r) => r.status === 'complete').map((r) => r.fileId).slice(0, 5000);
+  const ids = [];
+  for (const record of files.values()) {
+    if (record.sharing === false || !record.manifest) continue;
+    if (record.status === 'complete' || (record.status === 'downloading' && haves.get(record.fileId)?.size > 0)) ids.push(record.fileId);
+  }
+  return ids.slice(0, 5000);
 }
 
 function announce() {
@@ -355,11 +445,19 @@ async function findPeers(fileId) {
 // ---------------------------------------------------------------- reporting to the screen
 
 let broadcastTimer = null;
+let lastBadge = -1;
 function changed() {
   if (broadcastTimer) return;
   broadcastTimer = setTimeout(() => {
     broadcastTimer = null;
-    if (identity) bus.postMessage({ kind: 'state', state: snapshot() });
+    if (!identity) return;
+    bus.postMessage({ kind: 'state', state: snapshot() });
+    // The number on the toolbar icon: how many downloads are running.
+    const running = [...files.values()].filter((r) => r.status === 'downloading').length;
+    if (running !== lastBadge) {
+      lastBadge = running;
+      tellBackground({ cmd: 'badge', count: running });
+    }
   }, 150);
 }
 
@@ -391,14 +489,19 @@ function snapshot() {
       name,
       size: record.manifest?.size ?? null,
       kind: name ? fileKind(name) : 'other',
+      media: name ? mediaType(name) : null,
       risk: name ? fileRisk(name) : null,
       publisher: record.manifest ? publisherInfo(record.manifest.publisher) : null,
       sha256: record.status === 'complete' ? record.manifest.fileHash : null,
-      progress: record.status === 'complete' ? 1 : progress ? progress.bytes / Math.max(progress.size, 1) : 0,
+      progress:
+        record.status === 'complete' ? 1
+        : record.status === 'paused' ? record.pausedProgress ?? 0
+        : progress ? progress.bytes / Math.max(progress.size, 1) : 0,
       verify: info?.verify ?? 0,
       speed: info?.speed ?? 0,
       peers: info?.peers ?? [],
       log: info?.log ?? [],
+      sharing: record.sharing !== false,
       sent: record.sent ?? 0,
       error: record.error ?? null,
       addedAt: record.addedAt,
@@ -410,6 +513,7 @@ function snapshot() {
     trackers: trackers.map((t) => ({ url: t.url, connected: t.connected })),
     me: { publisherId: identity.publisherId, region: describeRegion(region) },
     uploads: network.uploads,
+    notify: settings.notify !== false,
     trusted: Object.entries(trusted).map(([id, name]) => ({ id, name })),
     blocked: Object.entries(blocked).flatMap(([kind, ids]) => Object.keys(ids).map((id) => ({ kind, id }))),
     files: list,

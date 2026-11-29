@@ -276,6 +276,33 @@ body.dragging::after {
 p { margin: 4px 0; }
 code { font-family: ui-monospace, Consolas, monospace; }
 
+.check { display: flex; gap: 8px; align-items: center; font-size: 13px; cursor: pointer; }
+
+/* ---------- viewer (videos, music, pictures) ---------- */
+.viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  background: #08080c;
+}
+.viewer-bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; color: #fff; }
+.viewer-title { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-close {
+  border: none;
+  background: rgb(255 255 255 / 0.15);
+  color: #fff;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 16px;
+}
+.viewer-close:hover { background: rgb(255 255 255 / 0.3); }
+.viewer-frame { flex: 1; width: 100%; border: 0; background: #000; }
+.viewer-note { color: rgb(255 255 255 / 0.7); font-size: 12px; text-align: center; padding: 8px; }
+
 /* ---------- messages ---------- */
 .toast {
   position: fixed;

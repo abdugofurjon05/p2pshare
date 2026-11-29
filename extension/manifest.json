@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "p2pshare",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Share files directly between browsers, anywhere in the world. Every piece is checked, and no server stores your files.",
   "minimum_chrome_version": "137",
   "action": {
@@ -19,7 +19,11 @@
     "128": "icons/icon128.png"
   },
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
-  "permissions": ["offscreen", "downloads", "unlimitedStorage"]
+  "permissions": ["offscreen", "downloads", "unlimitedStorage", "notifications", "contextMenus"],
+  "sandbox": {
+    "pages": ["viewer.html"]
+  }
 }

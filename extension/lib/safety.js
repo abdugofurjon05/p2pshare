@@ -50,6 +50,19 @@ const KINDS = {
   document: words('txt md srt vtt csv json pdf epub docx xlsx pptx odt ods odp rtf'),
 };
 
+// Videos, music and pictures that Chrome can play or show by itself. (No SVG or HTML: those can contain code.)
+const MEDIA_TYPES = {
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime', ogv: 'video/ogg',
+  mp3: 'audio/mpeg', wav: 'audio/wav', flac: 'audio/flac', aac: 'audio/aac', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', m4a: 'audio/mp4',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', bmp: 'image/bmp', webp: 'image/webp', avif: 'image/avif',
+};
+
+/** The media type ("video/mp4", "image/png", ...) of a file that can be played inside p2pshare, or null. */
+export function mediaType(fileName) {
+  const ext = extensionOf(String(fileName).toLowerCase()).slice(1);
+  return Object.hasOwn(MEDIA_TYPES, ext) ? MEDIA_TYPES[ext] : null;
+}
+
 /** "video", "audio", "image", "document", "archive", "program" or "other" */
 export function fileKind(fileName) {
   const ext = extensionOf(String(fileName).toLowerCase()).slice(1);

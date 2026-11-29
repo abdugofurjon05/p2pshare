@@ -48,8 +48,8 @@ export async function openStorage() {
       return {
         async hasPiece(index) {
           try {
-            await (await folder(dir)).getFileHandle(String(index));
-            return true;
+            const file = await (await (await folder(dir)).getFileHandle(String(index))).getFile();
+            return file.size > 0; // an empty file is a piece whose writing was interrupted
           } catch {
             return false;
           }
@@ -69,13 +69,13 @@ export async function openStorage() {
           }
         },
         /** The whole file as one Blob, made from the pieces (nothing is copied into memory). */
-        async blob(count) {
+        async blob(count, type = '') {
           const parts = [];
           if (count > 0) {
             const directory = await folder(dir);
             for (let index = 0; index < count; index++) parts.push(await (await directory.getFileHandle(String(index))).getFile());
           }
-          return new Blob(parts);
+          return new Blob(parts, { type });
         },
       };
     },

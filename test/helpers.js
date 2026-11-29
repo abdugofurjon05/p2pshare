@@ -1,7 +1,7 @@
 // Test helpers: pretend WebRTC data channels and in-memory storage, so the extension's core logic
 // can be tested in Node.js without a browser.
 import { Channel } from '../extension/lib/channel.js';
-import { serve } from '../extension/lib/swarm.js';
+import { serve, bitfieldOf } from '../extension/lib/swarm.js';
 import { createManifest } from '../extension/lib/manifest.js';
 
 /** Two connected pretend data channels: what one side sends, the other side receives. */
@@ -65,11 +65,20 @@ export async function shareBytes(identity, name, bytes, pieceSize) {
   return { ...shared, pieces };
 }
 
-/** An honest peer that seeds `files` (a Map of fileId -> { manifest, signature, pieces }). */
-export function honestPeer(id, files) {
+/**
+ * An honest peer that seeds `files` (a Map of fileId -> { manifest, signature, pieces }).
+ * If `pieces` holds only some of the pieces, it acts like a peer that is still downloading.
+ * claimsAll: it says it has every piece, even when some are missing.
+ */
+export function honestPeer(id, files, { claimsAll = false } = {}) {
   const stats = { pieceRequests: 0, sentBytes: 0 };
   const library = {
     get: async (fileId) => files.get(fileId) ?? null,
+    have: async (fileId) => {
+      const { manifest, pieces } = files.get(fileId);
+      const count = manifest.pieces.length;
+      return claimsAll || pieces.size === count ? null : bitfieldOf(pieces.keys(), count);
+    },
     readPiece: async (fileId, index) => files.get(fileId)?.pieces.get(index) ?? null,
     sent: (fileId, bytes) => (stats.sentBytes += bytes),
   };

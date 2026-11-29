@@ -89,6 +89,18 @@ async function waitForSavedFile(browser) {
 
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
+// The number on the extension's toolbar icon.
+const badge = (browser) => browser.page.evaluate(() => chrome.action.getBadgeText({}));
+
+async function eventually(check, timeout = 15_000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error('the expected change did not happen in time');
+}
+
 test('a file travels from one browser to another, directly with WebRTC', { timeout: 180_000 }, async () => {
   const alice = await openBrowser('alice');
   const bob = await openBrowser('bob');
@@ -125,9 +137,44 @@ test('a download waits until someone who has the file comes back online', { time
   // Dave starts the download anyway: it waits instead of failing.
   const card = await startDownload(dave, fileId);
   await card.locator('.file-status', { hasText: 'Waiting' }).waitFor({ timeout: 30_000 });
+  await eventually(async () => (await badge(dave)) === '1'); // the toolbar icon shows 1 running download
 
-  // Carol opens her browser again. Her shared file is still there, and Dave's download finishes by itself.
+  // Dave pauses it.
+  await card.getByRole('button', { name: 'Pause' }).click();
+  await card.locator('.file-status', { hasText: 'Paused' }).waitFor();
+  await eventually(async () => (await badge(dave)) === '');
+
+  // Carol opens her browser again. Her shared file is still there. Dave's download stays paused...
   await openBrowser('carol');
+  await dave.page.waitForTimeout(4000);
+  assert.equal(await card.getAttribute('data-status'), 'paused');
+
+  // ...until he clicks Resume. Then it finishes by itself.
+  await card.getByRole('button', { name: 'Resume' }).click();
   await dave.page.locator(`article.file[data-file-id="${fileId}"][data-status="complete"]`).waitFor({ timeout: 120_000 });
   assert.equal(await card.getAttribute('data-sha256'), sha256(original));
+});
+
+test('pictures are shown safely in a sandbox, and sharing can be turned off', { timeout: 180_000 }, async () => {
+  const erin = await openBrowser('erin');
+  const frank = await openBrowser('frank');
+  const picture = fs.readFileSync(path.join(EXTENSION, 'icons', 'icon128.png'));
+  const fileId = await shareFile(erin, 'photo.png', picture);
+  const card = await startDownload(frank, fileId);
+  await frank.page.locator(`article.file[data-file-id="${fileId}"][data-status="complete"]`).waitFor({ timeout: 60_000 });
+
+  // Frank looks at the picture without saving it.
+  await card.getByRole('button', { name: 'View' }).click();
+  const viewer = frank.page.frameLocator('iframe.viewer-frame');
+  await eventually(async () => (await viewer.locator('img').evaluate((img) => img.naturalWidth).catch(() => 0)) === 128);
+  // The viewer is a sandbox: its origin is "null", so it cannot reach the extension or its data.
+  assert.equal(await viewer.locator('body').evaluate(() => window.origin), 'null');
+  assert.equal(await viewer.locator('body').evaluate(() => typeof chrome?.runtime?.sendMessage), 'undefined');
+  await frank.page.getByRole('button', { name: 'Close' }).click();
+
+  // Erin turns sharing off for her picture. She keeps the file.
+  const erinCard = erin.page.locator(`article.file[data-file-id="${fileId}"]`);
+  await erinCard.getByRole('button', { name: 'More…' }).click();
+  await erinCard.getByRole('button', { name: 'Stop sharing' }).click();
+  await erinCard.locator('.file-status', { hasText: 'sharing is off' }).waitFor();
 });

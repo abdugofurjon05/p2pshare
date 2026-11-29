@@ -1,6 +1,6 @@
 {
   "name": "p2pshare",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Share files directly between browsers, anywhere in the world, with no central file server.",
   "private": true,
   "type": "module",

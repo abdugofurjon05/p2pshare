@@ -146,6 +146,7 @@ function buildSettings() {
   ui.blockedList = el('ul', { class: 'plain-list' });
   ui.fullId = el('code', { class: 'wrap' });
   ui.storage = el('p', { class: 'muted small' });
+  ui.notifyBox = el('input', { type: 'checkbox', onchange: () => act('preferences', { notify: ui.notifyBox.checked }) });
   return el(
     'section',
     { class: 'settings' },
@@ -154,6 +155,8 @@ function buildSettings() {
     ui.trackerInput,
     el('button', { class: 'secondary', onclick: saveTrackers }, 'Save trackers'),
     ui.trackerStatus,
+    el('h3', { text: 'Notifications' }),
+    el('label', { class: 'check' }, ui.notifyBox, 'Tell me when a download is finished'),
     el('h3', { text: 'Trusted publishers' }),
     ui.trustedList,
     el('h3', { text: 'Blocked' }),
@@ -184,6 +187,7 @@ function render() {
   ui.fullId.textContent = state.me.publisherId;
   // Show the saved list, but never overwrite what the user is typing.
   if (!trackersEdited) ui.trackerInput.value = state.trackers.map((t) => t.url).join('\n');
+  ui.notifyBox.checked = state.notify;
   renderFiles();
   renderSettingsLists();
   if (tab === 'settings') updateStorage();
@@ -240,7 +244,7 @@ function updateCard(card, parts, file) {
   );
   parts.status.className = `file-status ${file.status}`;
   parts.status.textContent = statusText(file);
-  parts.progress.hidden = !(file.status === 'importing' || file.status === 'downloading');
+  parts.progress.hidden = !['importing', 'downloading', 'paused'].includes(file.status);
   parts.bar.style.width = `${Math.round((file.phase === 'verifying' ? file.verify : file.progress ?? 0) * 100)}%`;
   parts.peers.textContent = peersText(file);
   parts.peers.hidden = !parts.peers.textContent;
@@ -251,7 +255,7 @@ function updateCard(card, parts, file) {
     parts.warning.textContent = `⚠ ${file.risk.reasons.join(' ')}`;
   }
   // Only rebuild the buttons when they change, so a click is never lost.
-  const key = `${file.status}|${card.mode}|${file.publisher?.trust ?? ''}`;
+  const key = `${file.status}|${card.mode}|${file.publisher?.trust ?? ''}|${file.sharing}`;
   if (key !== card.actionsKey) {
     card.actionsKey = key;
     parts.actions.replaceChildren(...actionButtons(card, file));
@@ -261,8 +265,10 @@ function updateCard(card, parts, file) {
 function statusText(file) {
   if (file.status === 'importing') return `Preparing… ${Math.round(file.progress * 100)}%`;
   if (file.status === 'failed') return `✖ ${file.error}`;
+  if (file.status === 'paused') return `Paused · ${Math.round(file.progress * 100)}%`;
   if (file.status === 'complete') {
     const sent = file.sent > 0 ? ` · ${formatBytes(file.sent)} sent to others` : '';
+    if (!file.sharing) return `✓ Ready · sharing is off${sent}`;
     return (file.origin === 'shared' ? '✓ Shared · others can download it from you' : '✓ Downloaded and checked · you share it too') + sent;
   }
   if (file.phase === 'verifying') return 'Checking the whole file…';
@@ -278,7 +284,9 @@ function peersText(file) {
   }
   if (file.peers.length) {
     const [closest] = file.peers;
-    return `From ${file.peers.length} peer${file.peers.length > 1 ? 's' : ''} · closest: ${closest.label} (${closest.rtt} ms)`;
+    const partial = file.peers.filter((peer) => peer.partial).length;
+    const helpers = partial ? ` (${partial} still downloading too)` : '';
+    return `From ${file.peers.length} peer${file.peers.length > 1 ? 's' : ''}${helpers} · closest: ${closest.label} (${closest.rtt} ms)`;
   }
   return file.log.at(-1) ?? '';
 }
@@ -312,12 +320,18 @@ function actionButtons(card, file) {
   }
   switch (file.status) {
     case 'downloading':
-      return [button('Cancel', () => act('remove', { fileId: file.fileId }))];
+      return [button('Pause', () => act('pause', { fileId: file.fileId })), button('Cancel', () => act('remove', { fileId: file.fileId }))];
+    case 'paused':
+      return [button('Resume', () => act('download', { fileId: file.fileId }), 'small-button primary'), button('Remove', () => act('remove', { fileId: file.fileId }))];
     case 'failed':
       return [button('Try again', () => act('download', { fileId: file.fileId }), 'small-button primary'), button('Remove', () => act('remove', { fileId: file.fileId }))];
     case 'complete': {
       if (card.mode === 'more') {
-        const more = [];
+        const more = [
+          file.sharing
+            ? button('Stop sharing', () => act('sharing', { fileId: file.fileId, sharing: false }, 'Sharing is off for this file. You still keep it.'))
+            : button('Share again', () => act('sharing', { fileId: file.fileId, sharing: true }, 'Sharing is on again')),
+        ];
         if (file.publisher?.trust === 'unknown') {
           more.push(button('Trust publisher', () => ((card.mode = 'trust'), render())));
           more.push(button('Block publisher', () => act('block', { kind: 'publishers', id: file.publisher.id }, 'Publisher blocked'), 'small-button danger-text'));
@@ -326,10 +340,12 @@ function actionButtons(card, file) {
         more.push(button('Back', backToNormal));
         return more;
       }
-      const list = [
-        button('Save', () => save(file), 'small-button primary'),
+      const list = [];
+      if (file.media) list.push(button(file.media.startsWith('image/') ? 'View' : '▶ Play', () => openViewer(file), 'small-button primary'));
+      list.push(
+        button('Save', () => save(file), file.media ? 'small-button' : 'small-button primary'),
         button('Copy link', () => copy(`p2pshare:${file.fileId}`, 'Link copied. Send it to anyone!')),
-      ];
+      );
       if (file.origin === 'downloaded') {
         list.push(el('a', { class: 'small-button', href: `https://www.virustotal.com/gui/file/${file.sha256}`, target: '_blank', rel: 'noopener noreferrer', title: 'Look up this exact file on VirusTotal' }, 'VirusTotal'));
       }
@@ -432,6 +448,34 @@ async function startDownload() {
   showPanels();
   switchTab('files');
   toast(result.already ? 'You already have this file.' : 'Looking for peers who have this file…');
+}
+
+// Plays a video or song, or shows a picture, in a sandboxed frame (viewer.html): the file cannot reach
+// the extension, your keys or your other files, even if it was made to attack the browser.
+async function openViewer(file) {
+  let media;
+  try {
+    media = await call('media', { fileId: file.fileId }, 60_000);
+  } catch (err) {
+    return toast(err.message, 'error');
+  }
+  const frame = el('iframe', { class: 'viewer-frame', src: 'viewer.html', title: file.name, allow: 'autoplay; fullscreen' });
+  const close = () => {
+    overlay.remove();
+    document.removeEventListener('keydown', onKey);
+  };
+  const onKey = (event) => event.key === 'Escape' && close();
+  const overlay = el(
+    'div',
+    { class: 'viewer', role: 'dialog', 'aria-label': file.name },
+    el('div', { class: 'viewer-bar' }, el('span', { class: 'viewer-title', text: file.name }), el('button', { class: 'viewer-close', 'aria-label': 'Close', onclick: close }, '✕')),
+    frame,
+    el('div', { class: 'viewer-note', text: '🔒 Played in a sandbox: this file cannot reach your data or the extension.' }),
+  );
+  // The sandbox has its own private origin, so the file is handed over as a message.
+  frame.addEventListener('load', () => frame.contentWindow.postMessage({ kind: 'show', blob: media.blob, type: media.type }, '*'), { once: true });
+  document.addEventListener('keydown', onKey);
+  document.body.append(overlay);
 }
 
 async function save(file, confirmed = false) {
