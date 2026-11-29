@@ -163,8 +163,23 @@ button.big { padding: 11px 14px; }
   padding: 28px 16px;
   border: 2px dashed var(--border);
 }
-.dropzone.over { border-color: var(--primary); background: var(--soft); }
 .dropzone-title { font-size: 16px; font-weight: 600; }
+
+/* While files are dragged over the big page */
+body.dragging::after {
+  content: "Drop to share";
+  position: fixed;
+  inset: 12px;
+  display: grid;
+  place-items: center;
+  border: 3px dashed var(--primary);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  color: var(--primary);
+  font-size: 22px;
+  font-weight: 700;
+  pointer-events: none;
+}
 
 .tabs { display: flex; border-bottom: 1px solid var(--border); }
 .tab {

@@ -13,8 +13,8 @@ before(async () => {
 after(() => tracker.close());
 
 // A small test client that remembers every message it receives.
-async function client(tz, offset, { hello = true } = {}) {
-  const ws = new WebSocket(url);
+async function client(tz, offset, { hello = true, server = url } = {}) {
+  const ws = new WebSocket(server);
   const inbox = [];
   const waiters = [];
   ws.addEventListener('message', (event) => {
@@ -109,4 +109,27 @@ test('bad clients are disconnected', async () => {
   // Flooding the tracker with messages.
   for (let i = 0; i < 200; i++) first.send({ type: 'find', fileId: FILE });
   assert.equal((await first.closed).reason, 'too many messages');
+});
+
+test('one internet address cannot open too many connections', async () => {
+  const small = await startTracker({ port: 0, host: '127.0.0.1', maxPerAddress: 2 });
+  const server = `ws://127.0.0.1:${small.port}`;
+  try {
+    const a = await client('Asia/Tokyo', 540, { server });
+    const b = await client('Asia/Tokyo', 540, { server });
+    const c = await client('Asia/Tokyo', 540, { server, hello: false });
+    assert.equal((await c.closed).reason, 'too many connections from your address');
+
+    // When one connection closes, there is room again.
+    a.ws.close();
+    await a.closed;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const d = await client('Asia/Tokyo', 540, { server });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(d.ws.readyState, WebSocket.OPEN);
+    b.ws.close();
+    d.ws.close();
+  } finally {
+    await small.close();
+  }
 });

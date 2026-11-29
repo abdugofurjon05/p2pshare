@@ -67,11 +67,12 @@ export async function shareBytes(identity, name, bytes, pieceSize) {
 
 /** An honest peer that seeds `files` (a Map of fileId -> { manifest, signature, pieces }). */
 export function honestPeer(id, files) {
+  const stats = { pieceRequests: 0, sentBytes: 0 };
   const library = {
     get: async (fileId) => files.get(fileId) ?? null,
     readPiece: async (fileId, index) => files.get(fileId)?.pieces.get(index) ?? null,
+    sent: (fileId, bytes) => (stats.sentBytes += bytes),
   };
-  const stats = { pieceRequests: 0 };
   return {
     id,
     label: id,

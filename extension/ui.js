@@ -92,11 +92,12 @@ function buildLayout() {
 
   ui.fileInput = el('input', {
     type: 'file',
+    multiple: true,
     hidden: true,
     onchange: () => {
-      const [file] = ui.fileInput.files;
+      const chosen = [...ui.fileInput.files];
       ui.fileInput.value = '';
-      if (file) shareFile(file);
+      shareFiles(chosen);
     },
   });
   const actions = el(
@@ -116,20 +117,10 @@ function buildLayout() {
 
   ui.sharePanel = el(
     'div',
-    {
-      class: 'panel dropzone',
-      ondragover: (event) => (event.preventDefault(), ui.sharePanel.classList.add('over')),
-      ondragleave: () => ui.sharePanel.classList.remove('over'),
-      ondrop: (event) => {
-        event.preventDefault();
-        ui.sharePanel.classList.remove('over');
-        const [file] = event.dataTransfer.files;
-        if (file) shareFile(file);
-      },
-    },
-    el('div', { class: 'dropzone-title', text: 'Drop a file here' }),
-    el('button', { class: 'secondary', onclick: () => ui.fileInput.click() }, 'or choose a file'),
-    el('div', { class: 'muted small', text: 'The file is copied into this browser and signed with your publisher ID. People with the link download it directly from you.' }),
+    { class: 'panel dropzone' },
+    el('div', { class: 'dropzone-title', text: 'Drop files anywhere on this page' }),
+    el('button', { class: 'secondary', onclick: () => ui.fileInput.click() }, 'or choose files'),
+    el('div', { class: 'muted small', text: 'Files are copied into this browser and signed with your publisher ID. People with the link download them directly from you.' }),
   );
 
   ui.tabFiles = el('button', { class: 'tab', onclick: () => switchTab('files') }, 'Files');
@@ -154,6 +145,7 @@ function buildSettings() {
   ui.trustedList = el('ul', { class: 'plain-list' });
   ui.blockedList = el('ul', { class: 'plain-list' });
   ui.fullId = el('code', { class: 'wrap' });
+  ui.storage = el('p', { class: 'muted small' });
   return el(
     'section',
     { class: 'settings' },
@@ -169,6 +161,8 @@ function buildSettings() {
     el('h3', { text: 'Your publisher ID' }),
     el('p', { class: 'muted small', text: 'Everything you share is signed with this ID. Give it to friends, so they can mark you as trusted.' }),
     ui.fullId,
+    el('h3', { text: 'Storage' }),
+    ui.storage,
     el('h3', { text: 'Privacy' }),
     el('p', {
       class: 'muted small',
@@ -192,6 +186,7 @@ function render() {
   if (!trackersEdited) ui.trackerInput.value = state.trackers.map((t) => t.url).join('\n');
   renderFiles();
   renderSettingsLists();
+  if (tab === 'settings') updateStorage();
 }
 
 function renderFiles() {
@@ -266,14 +261,21 @@ function updateCard(card, parts, file) {
 function statusText(file) {
   if (file.status === 'importing') return `Preparing… ${Math.round(file.progress * 100)}%`;
   if (file.status === 'failed') return `✖ ${file.error}`;
-  if (file.status === 'complete') return file.origin === 'shared' ? '✓ Shared · others can download it from you' : '✓ Downloaded and checked · you share it too';
+  if (file.status === 'complete') {
+    const sent = file.sent > 0 ? ` · ${formatBytes(file.sent)} sent to others` : '';
+    return (file.origin === 'shared' ? '✓ Shared · others can download it from you' : '✓ Downloaded and checked · you share it too') + sent;
+  }
   if (file.phase === 'verifying') return 'Checking the whole file…';
+  if (file.phase === 'waiting') return 'Waiting for someone who has this file to come online…';
   if (!file.name || file.phase === 'connecting') return 'Looking for peers who have it…';
   return `${Math.round(file.progress * 100)}% · ${formatBytes(file.speed)}/s`;
 }
 
 function peersText(file) {
   if (file.status !== 'downloading') return '';
+  if (file.phase === 'waiting' && file.reason) {
+    return `${file.reason[0].toUpperCase()}${file.reason.slice(1)}. It keeps trying by itself, even after Chrome restarts.`;
+  }
   if (file.peers.length) {
     const [closest] = file.peers;
     return `From ${file.peers.length} peer${file.peers.length > 1 ? 's' : ''} · closest: ${closest.label} (${closest.rtt} ms)`;
@@ -367,15 +369,56 @@ function onShareClick() {
   ui.fileInput.click();
 }
 
-async function shareFile(file) {
+async function shareFiles(list) {
+  if (!list.length) return;
   panel = null;
   showPanels();
   switchTab('files');
+  let shared = 0;
+  for (const file of list) {
+    try {
+      const result = await call('share', { file }, 24 * 60 * 60_000);
+      if (!result.existed) shared++;
+    } catch (err) {
+      toast(`${file.name}: ${err.message}`, 'error');
+      return;
+    }
+  }
+  if (shared === 0) toast(list.length === 1 ? 'You already share this file.' : 'You already share these files.');
+  else toast(`Shared ${shared === 1 ? 'the file' : `${shared} files`}! Use "Copy link" and send the link to anyone.`);
+}
+
+// On the big page, you can drop files anywhere to share them.
+function enableDropAnywhere() {
+  const hasFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes('Files');
+  let depth = 0;
+  document.addEventListener('dragenter', (event) => {
+    if (!hasFiles(event)) return;
+    depth++;
+    document.body.classList.add('dragging');
+  });
+  document.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) document.body.classList.remove('dragging');
+  });
+  document.addEventListener('dragover', (event) => hasFiles(event) && event.preventDefault());
+  document.addEventListener('drop', (event) => {
+    event.preventDefault();
+    depth = 0;
+    document.body.classList.remove('dragging');
+    shareFiles([...(event.dataTransfer?.files ?? [])]);
+  });
+}
+
+let storageCheckedAt = 0;
+async function updateStorage() {
+  if (Date.now() - storageCheckedAt < 3000) return;
+  storageCheckedAt = Date.now();
   try {
-    const result = await call('share', { file }, 24 * 60 * 60_000);
-    toast(result.existed ? 'You already share this file.' : 'Shared! Use "Copy link" and send the link to anyone.');
-  } catch (err) {
-    toast(err.message, 'error');
+    const { usage } = await navigator.storage.estimate();
+    ui.storage.textContent = `p2pshare uses ${formatBytes(usage ?? 0)} on this computer. Your files are kept inside Chrome so others can download them from you. Remove files you no longer need to free space.`;
+  } catch {
+    ui.storage.textContent = '';
   }
 }
 
@@ -429,6 +472,10 @@ function switchTab(name) {
   ui.settings.hidden = tab !== 'settings';
   ui.tabFiles.classList.toggle('active', tab === 'files');
   ui.tabSettings.classList.toggle('active', tab === 'settings');
+  if (tab === 'settings') {
+    storageCheckedAt = 0;
+    updateStorage();
+  }
 }
 
 function openFullView(hash) {
@@ -486,4 +533,5 @@ async function start() {
   if (!state) toast('The engine did not start. Try reloading the extension.', 'error');
 }
 
+if (view === 'full') enableDropAnywhere();
 start();

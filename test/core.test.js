@@ -29,17 +29,58 @@ test('a file downloads from two peers at the same time and arrives identical', a
   const files = new Map([[shared.fileId, shared]]);
   const storage = memoryPieces();
   const sentBy = new Set();
+  const peers = [honestPeer('alice', files), honestPeer('bob', files)];
 
   const { manifest } = await download({
     fileId: shared.fileId,
-    findPeers: async () => [honestPeer('alice', files), honestPeer('bob', files)],
+    findPeers: async () => peers,
     storage,
-    onEvent: (event) => event.type === 'progress' && sentBy.add(event.peer),
+    onEvent: (event) => event.peer && event.type === 'progress' && sentBy.add(event.peer),
   });
 
   assert.equal(manifest.name, 'holiday.mp4');
   assert.ok(sameBytes(joinPieces(storage, manifest.pieces.length), original));
   assert.deepEqual([...sentBy].sort(), ['alice', 'bob'], 'both peers should send pieces');
+  assert.equal(peers[0].stats.sentBytes + peers[1].stats.sentBytes, original.length, 'each seeder counts what it sent');
+});
+
+test('a download waits until someone who has the file comes online', async () => {
+  const alice = await createIdentity();
+  const original = randomBytes(300_000);
+  const shared = await shareBytes(alice, 'notes.pdf', original, PIECE);
+  const files = new Map([[shared.fileId, shared]]);
+  const storage = memoryPieces();
+  const events = [];
+  let searches = 0;
+
+  await download({
+    fileId: shared.fileId,
+    findPeers: async () => (++searches < 3 ? [] : [honestPeer('alice', files)]), // Alice comes online later
+    storage,
+    rounds: Infinity,
+    retryDelay: 10,
+    onEvent: (event) => events.push(event),
+  });
+
+  assert.equal(searches, 3);
+  const waits = events.filter((e) => e.type === 'waiting');
+  assert.equal(waits.length, 2);
+  assert.match(waits[0].reason, /nobody online has this file/);
+  assert.ok(sameBytes(joinPieces(storage, shared.manifest.pieces.length), original));
+});
+
+test('a waiting download can be cancelled', async () => {
+  const controller = new AbortController();
+  const waiting = download({
+    fileId: 'a'.repeat(64),
+    findPeers: async () => [],
+    storage: memoryPieces(),
+    rounds: Infinity,
+    retryDelay: 50,
+    signal: controller.signal,
+  });
+  setTimeout(() => controller.abort(), 120);
+  await assert.rejects(waiting, (err) => err.code === 'cancelled');
 });
 
 test('a peer that sends damaged pieces is banned, and the download still works', async () => {
@@ -81,9 +122,10 @@ test('fake and forged manifests are rejected', async () => {
   const events = [];
   await assert.rejects(
     download({ fileId, findPeers: async () => [liar], storage: memoryPieces(), onEvent: (e) => events.push(e), ...fast }),
-    /none of the peers could send this file/,
+    /sent bad data and were banned/,
   );
   assert.ok(events.some((e) => e.type === 'peer-failed' && /fake manifest/.test(e.reason)));
+  assert.match(events.find((e) => e.type === 'waiting').reason, /none of the peers could send this file/);
 });
 
 test('a publisher cannot lie about the whole-file fingerprint', async () => {

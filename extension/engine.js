@@ -1,37 +1,53 @@
 // The engine. It runs in a hidden page (an "offscreen document") that stays open in the background:
 //  - it stays connected to the tracker(s), the "phone book" that helps peers find each other
-//  - it connects directly to other peers with WebRTC (works across the world, always encrypted)
-//  - it shares your files with others, and downloads files from the closest, fastest peers
+//  - it connects directly to other peers with WebRTC (net/peer-network.js)
+//  - it shares your files, and downloads files from the closest, fastest peers
 // The popup and the big page only show what the engine reports, and send it commands.
-import { Channel } from './lib/channel.js';
+import { DEFAULT_TRACKERS, ICE_SERVERS, MAX_UPLOAD_PEERS } from './config.js';
 import { serve, download } from './lib/swarm.js';
 import { createManifest } from './lib/manifest.js';
 import { createIdentity } from './lib/crypto.js';
 import { myRegion, regionDistance, describeRegion, validRegion } from './lib/region.js';
 import { safeFileName, fileRisk, fileKind, printable } from './lib/safety.js';
 import { isHex, randomHex } from './lib/bytes.js';
+import { TrackerClient } from './net/tracker-client.js';
+import { PeerNetwork } from './net/peer-network.js';
 import { openStorage } from './storage.js';
-
-const DEFAULT_TRACKERS = ['ws://localhost:8080'];
-// STUN servers tell a browser its public internet address, so peers behind home routers can connect.
-const ICE_SERVERS = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
-const MAX_UPLOAD_PEERS = 16;
 
 const bus = new BroadcastChannel('p2pshare'); // talks to the popup and the big page
 const region = myRegion();
-const peerId = randomHex(16); // new every time the engine starts, and NOT linked to your publisher ID
-
+const files = new Map(); // fileId -> saved record
+const live = new Map(); // fileId (or import id) -> progress information that is not saved
+const downloads = new Map(); // fileId -> { controller, done }
 let storage;
 let identity;
 let settings;
 let trusted;
 let blocked;
 let trackers = [];
-const files = new Map(); // fileId -> saved record
-const live = new Map(); // fileId (or import id) -> progress information that is not saved
-const downloads = new Map(); // fileId -> { controller, done }
-const uploads = new Set(); // channels of peers that are downloading from us
-let pendingOffers = 0;
+
+// What we offer to other peers: only complete files.
+const library = {
+  async get(fileId) {
+    const record = files.get(fileId);
+    return record?.status === 'complete' ? record : null;
+  },
+  readPiece: (fileId, index) => storage.pieces(files.get(fileId).dir).readPiece(index),
+  sent(fileId, bytes) {
+    const record = files.get(fileId);
+    if (!record) return;
+    record.sent = (record.sent ?? 0) + bytes;
+    saveLater(record);
+    changed();
+  },
+};
+
+const network = new PeerNetwork({
+  iceServers: ICE_SERVERS,
+  maxUploads: MAX_UPLOAD_PEERS,
+  onUpload: (channel) => serve(channel, library),
+  onChange: () => changed(),
+});
 
 const ready = init();
 
@@ -104,7 +120,7 @@ bus.addEventListener('message', async ({ data }) => {
     const result = await commands[data.cmd](data.args ?? {});
     bus.postMessage({ kind: 'reply', id: data.id, ok: true, result: result ?? null });
   } catch (err) {
-    bus.postMessage({ kind: 'reply', id: data.id, ok: false, error: err.message });
+    bus.postMessage({ kind: 'reply', id: data.id, ok: false, error: friendlyError(err) });
   }
   changed();
 });
@@ -114,6 +130,11 @@ function parseFileId(text) {
   const match = /[0-9a-f]{64}/i.exec(String(text ?? ''));
   if (!match) throw new Error('That is not a p2pshare link. It should look like p2pshare:3fa29c… (64 characters)');
   return match[0].toLowerCase();
+}
+
+function friendlyError(err) {
+  if (err?.name === 'QuotaExceededError') return 'There is not enough free disk space. Free some space, then try again.';
+  return err?.message ?? String(err);
 }
 
 // ---------------------------------------------------------------- sharing
@@ -134,10 +155,12 @@ async function shareFile(file) {
         changed();
       },
     });
-    if (files.get(fileId)?.status === 'complete') {
+    const existing = files.get(fileId);
+    if (existing?.status === 'complete') {
       await storage.removeDir(dir); // we already share exactly this file
       return { fileId, existed: true };
     }
+    if (existing) await removeFile(fileId); // an unfinished download of this same file: our full copy replaces it
     const record = { fileId, dir, origin: 'shared', status: 'complete', manifest, signature, addedAt: info.addedAt };
     await storage.saveFile(record);
     files.set(fileId, record);
@@ -152,15 +175,6 @@ async function shareFile(file) {
   }
 }
 
-// What we offer to other peers: only complete files.
-const library = {
-  get: async (fileId) => {
-    const record = files.get(fileId);
-    return record?.status === 'complete' ? record : null;
-  },
-  readPiece: (fileId, index) => storage.pieces(files.get(fileId).dir).readPiece(index),
-};
-
 // ---------------------------------------------------------------- downloading
 
 async function startDownload(fileId) {
@@ -173,7 +187,7 @@ async function startDownload(fileId) {
   files.set(fileId, record);
   await storage.saveFile(record);
 
-  const info = { phase: 'connecting', progress: null, peers: [], log: [], speed: 0 };
+  const info = { phase: 'connecting', progress: null, peers: [], log: [], speed: 0, reason: null };
   live.set(fileId, info);
   const controller = new AbortController();
   const measureSpeed = speedMeter();
@@ -183,24 +197,9 @@ async function startDownload(fileId) {
     storage: storage.pieces(record.dir),
     isBlockedPublisher: (id) => Object.hasOwn(blocked.publishers, id),
     signal: controller.signal,
-    onEvent(event) {
-      if (event.type === 'found') {
-        Object.assign(record, { manifest: event.manifest, signature: event.signature });
-        storage.saveFile(record); // now the name is known, and a restart can continue the download
-        info.phase = 'downloading';
-      } else if (event.type === 'peers') {
-        info.peers = event.peers;
-      } else if (event.type === 'progress') {
-        info.progress = event;
-        info.speed = measureSpeed(event.bytes);
-      } else if (event.type === 'verifying') {
-        info.phase = 'verifying';
-        info.verify = event.total ? event.done / event.total : 1;
-      } else if (event.type === 'peer-failed' || event.type === 'peer-banned') {
-        info.log = [...info.log.slice(-4), `${event.peer}: ${event.reason}`];
-      }
-      changed();
-    },
+    rounds: Infinity, // keep trying until it works or you cancel, like other file-sharing apps
+    retryDelay: (round) => Math.min(3000 * round, 60_000),
+    onEvent: (event) => onDownloadEvent(record, info, measureSpeed, event),
   })
     .then(async ({ manifest, signature }) => {
       Object.assign(record, { manifest, signature, status: 'complete' });
@@ -208,9 +207,9 @@ async function startDownload(fileId) {
       announce(); // now we share it too
     })
     .catch(async (err) => {
-      if (err.code === 'cancelled' || !files.has(fileId)) return;
+      if (err.code === 'cancelled' || files.get(fileId) !== record) return;
       record.status = 'failed';
-      record.error = err.message;
+      record.error = friendlyError(err);
       if (err.code === 'bad-file') await storage.removeDir(record.dir); // these pieces are useless
       await storage.saveFile(record);
     })
@@ -222,6 +221,42 @@ async function startDownload(fileId) {
   downloads.set(fileId, { controller, done });
   changed();
   return { started: true };
+}
+
+function onDownloadEvent(record, info, measureSpeed, event) {
+  switch (event.type) {
+    case 'searching':
+      info.phase = 'connecting';
+      break;
+    case 'found':
+      Object.assign(record, { manifest: event.manifest, signature: event.signature });
+      storage.saveFile(record).catch(() => {}); // now the name is known, and a restart can continue
+      break;
+    case 'peers':
+      info.phase = 'downloading';
+      info.peers = event.peers;
+      info.reason = null;
+      break;
+    case 'progress':
+      info.progress = event;
+      info.speed = measureSpeed(event.bytes);
+      break;
+    case 'waiting':
+      info.phase = 'waiting';
+      info.reason = event.reason;
+      info.peers = [];
+      info.speed = 0;
+      break;
+    case 'verifying':
+      info.phase = 'verifying';
+      info.verify = event.total ? event.done / event.total : 1;
+      break;
+    case 'peer-failed':
+    case 'peer-banned':
+      info.log = [...info.log.slice(-4), `${event.peer}: ${event.reason}`];
+      break;
+  }
+  changed();
 }
 
 async function removeFile(fileId) {
@@ -257,19 +292,54 @@ function speedMeter() {
   };
 }
 
-// ---------------------------------------------------------------- finding and connecting to peers
+// The "sent to others" numbers change often, so they are saved at most every 5 seconds.
+const unsaved = new Set();
+let saveTimer = null;
+function saveLater(record) {
+  unsaved.add(record);
+  saveTimer ??= setTimeout(async () => {
+    saveTimer = null;
+    const batch = [...unsaved];
+    unsaved.clear();
+    for (const item of batch) if (files.get(item.fileId) === item) await storage.saveFile(item).catch(() => {});
+  }, 5000);
+}
+
+// ---------------------------------------------------------------- trackers and peers
+
+function connectTrackers() {
+  for (const tracker of trackers) tracker.stop();
+  trackers = settings.trackers.map(
+    (url) =>
+      new TrackerClient(url, {
+        region,
+        sharedFiles: sharedFileIds,
+        onSignal: (tracker, from, data) => network.handleSignal(tracker, from, data),
+        onChange: changed,
+      }),
+  );
+}
+
+function sharedFileIds() {
+  return [...files.values()].filter((r) => r.status === 'complete').map((r) => r.fileId).slice(0, 5000);
+}
+
+function announce() {
+  for (const tracker of trackers) tracker.announce();
+}
 
 /** Asks the trackers who has the file. Closest peers (by time zone) first. */
 async function findPeers(fileId) {
   for (let waited = 0; !trackers.some((t) => t.connected) && waited < 5000; waited += 250) await sleep(250);
   const online = trackers.filter((t) => t.connected);
-  if (!online.length) throw new Error('not connected to a tracker. Check the tracker address in Settings.');
+  if (!online.length) throw new Error('not connected to a tracker (check the tracker address in Settings)');
+  const ours = new Set(trackers.map((t) => t.peerId));
   const answers = await Promise.allSettled(online.map(async (tracker) => (await tracker.find(fileId)).map((p) => ({ ...p, tracker }))));
   const found = new Map();
   for (const answer of answers) {
     if (answer.status !== 'fulfilled') continue;
     for (const peer of answer.value) {
-      if (isHex(peer?.peerId, 32) && peer.peerId !== peerId && validRegion(peer.region) && !found.has(peer.peerId)) {
+      if (isHex(peer?.peerId, 32) && !ours.has(peer.peerId) && validRegion(peer.region) && !found.has(peer.peerId)) {
         found.set(peer.peerId, peer);
       }
     }
@@ -278,246 +348,8 @@ async function findPeers(fileId) {
     .sort((a, b) => regionDistance(region, a.region) - regionDistance(region, b.region))
     .map((peer) => {
       const label = `${describeRegion(peer.region)} #${peer.peerId.slice(0, 4)}`;
-      return { id: peer.peerId, label, connect: () => connectTo(peer.tracker, peer.peerId, label) };
+      return { id: peer.peerId, label, connect: () => network.connect(peer.tracker, peer.peerId, label) };
     });
-}
-
-/** Connects directly to another peer with WebRTC. The tracker only passes the "offer" and "answer". */
-async function connectTo(tracker, remoteId, label) {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-  const dataChannel = pc.createDataChannel('p2pshare');
-  const connId = randomHex(8);
-  try {
-    await pc.setLocalDescription(await pc.createOffer());
-    await iceGathered(pc);
-    const { data } = await tracker.exchange(remoteId, { kind: 'offer', connId, sdp: pc.localDescription.sdp });
-    if (data.kind === 'busy') throw new Error('this peer is busy right now');
-    if (typeof data.sdp !== 'string') throw new Error('sent a broken answer');
-    await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
-    await channelOpen(dataChannel, 15_000);
-  } catch (err) {
-    pc.close();
-    throw err;
-  }
-  const channel = new Channel(dataChannel, { label });
-  watchConnection(pc, channel);
-  return channel;
-}
-
-/** Another peer wants to download from us. */
-async function acceptOffer(tracker, from, { connId, sdp }) {
-  if (uploads.size + pendingOffers >= MAX_UPLOAD_PEERS) {
-    return tracker.send({ type: 'signal', to: from, data: { kind: 'busy', connId } });
-  }
-  pendingOffers++;
-  let pending = true;
-  const settle = () => {
-    if (pending) pendingOffers--;
-    pending = false;
-  };
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-  const giveUp = setTimeout(() => {
-    settle();
-    pc.close();
-  }, 30_000); // the peer must connect within 30 seconds
-  pc.addEventListener('datachannel', ({ channel: dataChannel }) => {
-    const channel = new Channel(dataChannel, { label: `peer #${from.slice(0, 4)}`, maxInFlight: 8 });
-    serve(channel, library);
-    watchConnection(pc, channel);
-    const opened = () => {
-      clearTimeout(giveUp);
-      settle();
-      uploads.add(channel);
-      changed();
-    };
-    if (dataChannel.readyState === 'open') opened();
-    else dataChannel.addEventListener('open', opened, { once: true });
-    channel.on('close', () => {
-      uploads.delete(channel);
-      changed();
-    });
-  });
-  try {
-    await pc.setRemoteDescription({ type: 'offer', sdp });
-    await pc.setLocalDescription(await pc.createAnswer());
-    await iceGathered(pc);
-    tracker.send({ type: 'signal', to: from, data: { kind: 'answer', connId, sdp: pc.localDescription.sdp } });
-  } catch {
-    clearTimeout(giveUp);
-    settle();
-    pc.close();
-  }
-}
-
-function watchConnection(pc, channel) {
-  channel.on('close', () => pc.close());
-  pc.addEventListener('connectionstatechange', () => {
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') channel.close(new Error('the connection was lost'));
-  });
-}
-
-// Wait (at most 3 seconds) until the browser has found all the ways it can be reached.
-function iceGathered(pc, timeout = 3000) {
-  return new Promise((resolve) => {
-    if (pc.iceGatheringState === 'complete') return resolve();
-    const finish = () => {
-      clearTimeout(timer);
-      pc.removeEventListener('icegatheringstatechange', check);
-      resolve();
-    };
-    const check = () => pc.iceGatheringState === 'complete' && finish();
-    const timer = setTimeout(finish, timeout);
-    pc.addEventListener('icegatheringstatechange', check);
-  });
-}
-
-function channelOpen(dataChannel, timeout) {
-  return new Promise((resolve, reject) => {
-    if (dataChannel.readyState === 'open') return resolve();
-    const timer = setTimeout(() => reject(new Error('could not connect (a firewall or router may block it)')), timeout);
-    dataChannel.addEventListener('open', () => {
-      clearTimeout(timer);
-      resolve();
-    }, { once: true });
-    dataChannel.addEventListener('close', () => {
-      clearTimeout(timer);
-      reject(new Error('the connection was closed'));
-    }, { once: true });
-  });
-}
-
-// ---------------------------------------------------------------- trackers
-
-function connectTrackers() {
-  for (const tracker of trackers) tracker.stop();
-  trackers = settings.trackers.map((url) => new TrackerClient(url));
-}
-
-function sharedFileIds() {
-  return [...files.values()].filter((r) => r.status === 'complete').map((r) => r.fileId).slice(0, 5000);
-}
-
-function announce() {
-  for (const tracker of trackers) tracker.send({ type: 'announce', files: sharedFileIds() });
-}
-
-class TrackerClient {
-  constructor(url) {
-    this.url = url;
-    this.connected = false;
-    this.stopped = false;
-    this.delay = 1000;
-    this.waiting = new Map();
-    this.open();
-  }
-
-  open() {
-    if (this.stopped) return;
-    let ws;
-    try {
-      ws = new WebSocket(this.url);
-    } catch {
-      return this.retry();
-    }
-    this.ws = ws;
-    ws.addEventListener('open', () => {
-      this.connected = true;
-      this.delay = 1000;
-      this.send({ type: 'hello', peerId, region });
-      this.send({ type: 'announce', files: sharedFileIds() });
-      changed();
-    });
-    ws.addEventListener('message', (event) => this.onMessage(event.data));
-    ws.addEventListener('close', () => {
-      this.connected = false;
-      for (const { reject } of this.waiting.values()) reject(new Error('lost the connection to the tracker'));
-      this.waiting.clear();
-      changed();
-      this.retry();
-    });
-  }
-
-  retry() {
-    if (this.stopped) return;
-    this.timer = setTimeout(() => this.open(), this.delay);
-    this.delay = Math.min(this.delay * 2, 30_000); // wait longer after each failed try
-  }
-
-  stop() {
-    this.stopped = true;
-    clearTimeout(this.timer);
-    this.ws?.close();
-  }
-
-  send(message) {
-    if (!this.connected || this.ws.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify(message));
-    return true;
-  }
-
-  wait(key, timeout) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.waiting.delete(key);
-        reject(new Error('the tracker did not answer in time'));
-      }, timeout);
-      this.waiting.set(key, {
-        resolve: (value) => (clearTimeout(timer), resolve(value)),
-        reject: (err) => (clearTimeout(timer), reject(err)),
-      });
-    });
-  }
-
-  settle(key, outcome, value) {
-    const waiter = this.waiting.get(key);
-    if (!waiter) return;
-    this.waiting.delete(key);
-    waiter[outcome](value);
-  }
-
-  async find(fileId) {
-    const rid = randomHex(8);
-    const answer = this.wait(`find:${rid}`, 8000);
-    this.send({ type: 'find', rid, fileId });
-    const { peers } = await answer;
-    return Array.isArray(peers) ? peers : [];
-  }
-
-  /** Sends our "offer" to a peer and waits for its "answer". */
-  async exchange(to, data) {
-    const answer = this.wait(`conn:${data.connId}`, 15_000);
-    this.send({ type: 'signal', to, data });
-    const reply = await answer;
-    if (reply.from !== to) throw new Error('got an answer from the wrong peer');
-    return reply;
-  }
-
-  onMessage(text) {
-    let message;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      return;
-    }
-    if (message?.type === 'peers') {
-      this.settle(`find:${message.rid}`, 'resolve', message);
-    } else if (message?.type === 'signal') {
-      onSignal(this, message.from, message.data);
-    } else if (message?.type === 'error') {
-      if (message.rid) this.settle(`find:${message.rid}`, 'reject', new Error(String(message.message ?? 'tracker error')));
-      if (message.connId) this.settle(`conn:${message.connId}`, 'reject', new Error('that peer went offline'));
-    }
-  }
-}
-
-// Messages from other peers, passed on by a tracker. They come from strangers, so check everything.
-function onSignal(tracker, from, data) {
-  if (!isHex(from, 32) || data === null || typeof data !== 'object' || !isHex(data.connId, 16)) return;
-  if (data.kind === 'offer' && typeof data.sdp === 'string' && data.sdp.length < 50_000) {
-    acceptOffer(tracker, from, data);
-  } else if (data.kind === 'answer' || data.kind === 'busy') {
-    tracker.settle(`conn:${data.connId}`, 'resolve', { from, data });
-  }
 }
 
 // ---------------------------------------------------------------- reporting to the screen
@@ -555,6 +387,7 @@ function snapshot() {
       origin: record.origin,
       status: record.status,
       phase: info?.phase ?? null,
+      reason: info?.reason ?? null,
       name,
       size: record.manifest?.size ?? null,
       kind: name ? fileKind(name) : 'other',
@@ -566,6 +399,7 @@ function snapshot() {
       speed: info?.speed ?? 0,
       peers: info?.peers ?? [],
       log: info?.log ?? [],
+      sent: record.sent ?? 0,
       error: record.error ?? null,
       addedAt: record.addedAt,
     });
@@ -575,7 +409,7 @@ function snapshot() {
     online: trackers.some((t) => t.connected),
     trackers: trackers.map((t) => ({ url: t.url, connected: t.connected })),
     me: { publisherId: identity.publisherId, region: describeRegion(region) },
-    uploads: uploads.size,
+    uploads: network.uploads,
     trusted: Object.entries(trusted).map(([id, name]) => ({ id, name })),
     blocked: Object.entries(blocked).flatMap(([kind, ids]) => Object.keys(ids).map((id) => ({ kind, id }))),
     files: list,

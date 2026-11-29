@@ -6,6 +6,7 @@ import { sha256Hex, createSha256 } from './crypto.js';
  * Answers the requests of another peer on one channel.
  *   library.get(fileId)              -> { manifest, signature } if we share that file, else null
  *   library.readPiece(fileId, index) -> the bytes of that piece, or null
+ *   library.sent(fileId, bytes)      -> optional: told how much we sent, for the statistics
  */
 export function serve(channel, library) {
   channel.on('request', async (message, body, reply) => {
@@ -42,6 +43,7 @@ async function answer(message, library) {
       if (!data || (await sha256Hex(data)) !== manifest.pieces[index]) {
         throw publicError('damaged', 'this peer has a damaged copy of that piece');
       }
+      library.sent?.(message.fileId, data.length);
       return [{ type: 'piece', index }, data];
     }
     default:
@@ -63,7 +65,10 @@ function publicError(code, message) {
  * Downloads one file from several peers at the same time.
  *   findPeers()  -> candidates, closest first: [{ id, label, connect() -> Promise<Channel> }]
  *   storage      -> { hasPiece(i), putPiece(i, bytes), readPiece(i) } for this file
- *   onEvent      -> reports for the screen: found, peers, progress, peer-failed, peer-banned, verifying
+ *   onEvent      -> reports for the screen: searching, found, peers, progress, waiting,
+ *                   peer-failed, peer-banned, verifying
+ *   rounds       -> how many times to look for peers (Infinity = until it works or is cancelled)
+ *   retryDelay   -> how long to wait before the next round: a number (x round) or round => ms
  * Returns { manifest, signature } once every piece AND the whole file are checked.
  */
 export async function download({
@@ -78,48 +83,54 @@ export async function download({
   rounds = 3,
   retryDelay = 3000,
 }) {
+  const delayFor = typeof retryDelay === 'function' ? retryDelay : (round) => retryDelay * round;
   const banned = new Set(); // peers that lied to us
   let file = null; // { manifest, signature }, once a peer sent a valid one
   let todo = null; // the piece numbers we still need
-  let sawPeers = false;
   const progress = { done: 0, total: 0, bytes: 0, size: 0 };
 
-  for (let round = 1; round <= rounds; round++) {
-    if (round > 1) await sleep(retryDelay * (round - 1), signal);
+  for (let round = 1; ; round++) {
     throwIfCancelled(signal);
-    const candidates = (await findPeers()).filter((candidate) => !banned.has(candidate.id)).slice(0, maxPeers);
-    sawPeers ||= candidates.length > 0;
+    onEvent({ type: 'searching' });
+    let problem = null;
+    let candidates = [];
+    try {
+      const found = await findPeers();
+      candidates = found.filter((candidate) => !banned.has(candidate.id)).slice(0, maxPeers);
+      if (found.length && !candidates.length) problem = 'the peers who have this file sent bad data and were banned';
+    } catch (err) {
+      problem = err.message;
+    }
     const sources = await openSources(candidates, fileId, banned, onEvent);
     try {
       throwIfCancelled(signal);
-      if (!sources.length) continue;
-      if (!file) {
-        file = sources[0].file;
-        if (isBlockedPublisher(file.manifest.publisher)) throw new Error('you blocked the publisher of this file');
-        todo = [];
-        progress.total = file.manifest.pieces.length;
-        progress.size = file.manifest.size;
-        for (let index = 0; index < progress.total; index++) {
-          if (await storage.hasPiece(index)) {
-            progress.done++; // we already have it (from an earlier, interrupted download)
-            progress.bytes += pieceLength(file.manifest, index);
-          } else {
-            todo.push(index);
-          }
+      if (sources.length) {
+        if (!file) {
+          file = sources[0].file;
+          if (isBlockedPublisher(file.manifest.publisher)) throw new Error('you blocked the publisher of this file');
+          todo = await missingPieces(file.manifest, storage, progress);
+          onEvent({ type: 'found', ...file });
+          onEvent({ type: 'progress', ...progress }); // pieces we already had from an earlier try
         }
-        onEvent({ type: 'found', ...file });
+        onEvent({ type: 'peers', peers: sources.map(({ candidate, rtt }) => ({ label: candidate.label, rtt })) });
+        await fetchPieces({ fileId, manifest: file.manifest, sources, todo, storage, banned, progress, onEvent, requestsPerPeer, signal });
+        throwIfCancelled(signal);
+        if (todo.length === 0) break;
       }
-      onEvent({ type: 'peers', peers: sources.map(({ candidate, rtt }) => ({ label: candidate.label, rtt })) });
-      await fetchPieces({ fileId, manifest: file.manifest, sources, todo, storage, banned, progress, onEvent, requestsPerPeer, signal });
-      throwIfCancelled(signal);
-      if (todo.length === 0) break;
     } finally {
       for (const source of sources) source.channel.close();
     }
-  }
 
-  if (!file) throw new Error(sawPeers ? 'none of the peers could send this file' : 'nobody online has this file right now');
-  if (todo.length > 0) throw new Error('the peers went offline before the download was finished. Try again later.');
+    if (!problem) {
+      if (sources.length) problem = 'the peers went offline before the download was finished';
+      else if (candidates.length) problem = file ? 'could not connect to the peers who have this file' : 'none of the peers could send this file';
+      else problem = file ? 'nobody who has this file is online right now' : 'nobody online has this file right now';
+    }
+    if (round >= rounds) throw new Error(problem);
+    const wait = delayFor(round);
+    onEvent({ type: 'waiting', reason: problem, retryIn: wait });
+    await sleep(wait, signal);
+  }
 
   // Last check: the fingerprint of the whole file. This also proves that the SHA-256 we show
   // (for example for VirusTotal) really belongs to this file.
@@ -135,6 +146,22 @@ export async function download({
     throw Object.assign(new Error("the file does not match the publisher's fingerprint, so it was deleted"), { code: 'bad-file' });
   }
   return file;
+}
+
+// Which pieces do we still need? (After an interrupted download, some are already stored.)
+async function missingPieces(manifest, storage, progress) {
+  const todo = [];
+  progress.total = manifest.pieces.length;
+  progress.size = manifest.size;
+  for (let index = 0; index < progress.total; index++) {
+    if (await storage.hasPiece(index)) {
+      progress.done++;
+      progress.bytes += pieceLength(manifest, index);
+    } else {
+      todo.push(index);
+    }
+  }
+  return todo;
 }
 
 // Connects to the candidates, says hello, measures the ping and asks for the manifest.

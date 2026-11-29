@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "p2pshare",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Share files directly between browsers, anywhere in the world. Every piece is checked, and no server stores your files.",
   "minimum_chrome_version": "137",
   "action": {

@@ -15,9 +15,15 @@ const MAX_FILES_PER_PEER = 5000;
 const MAX_PEERS_PER_ANSWER = 20;
 const MAX_PEERS = 10_000;
 
-export function startTracker({ port = 8080, host = '0.0.0.0', log = () => {} } = {}) {
+/**
+ * trustProxy     -> true when the tracker runs behind a hosting service's proxy (then the real
+ *                   internet address of each peer is read from the X-Forwarded-For header)
+ * maxPerAddress  -> how many connections one internet address may open
+ */
+export function startTracker({ port = 8080, host = '0.0.0.0', trustProxy = false, maxPerAddress = 20, log = () => {} } = {}) {
   const peers = new Map(); // peerId -> { id, ws, region, files: Set }
   const swarms = new Map(); // fileId -> Set of peerIds that share it
+  const perAddress = new Map(); // internet address -> number of open connections
 
   // A plain web page, so you (or a hosting service) can check that the tracker is running.
   const server = http.createServer((request, response) => {
@@ -26,8 +32,13 @@ export function startTracker({ port = 8080, host = '0.0.0.0', log = () => {} } =
   });
   const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
-  wss.on('connection', (ws) => {
-    if (peers.size >= MAX_PEERS) return ws.close(1013, 'tracker is full');
+  wss.on('connection', (ws, request) => {
+    if (wss.clients.size > MAX_PEERS) return ws.close(1013, 'tracker is full');
+    // Protection: one computer cannot open hundreds of connections.
+    const address = clientAddress(request, trustProxy);
+    if ((perAddress.get(address) ?? 0) >= maxPerAddress) return ws.close(1008, 'too many connections from your address');
+    perAddress.set(address, (perAddress.get(address) ?? 0) + 1);
+
     let me = null;
     let tokens = 100; // protection against floods: about 20 messages per second are allowed
     let lastRefill = Date.now();
@@ -35,6 +46,9 @@ export function startTracker({ port = 8080, host = '0.0.0.0', log = () => {} } =
     ws.on('pong', () => (ws.isAlive = true));
     ws.on('error', () => {});
     ws.on('close', () => {
+      const left = perAddress.get(address) - 1;
+      if (left > 0) perAddress.set(address, left);
+      else perAddress.delete(address);
       if (!me) return;
       setFiles(me, []);
       peers.delete(me.id);
@@ -126,6 +140,14 @@ export function startTracker({ port = 8080, host = '0.0.0.0', log = () => {} } =
     }
   }, 30_000);
 
+  // Every 10 minutes: a short line for the server's log (no addresses, nothing private).
+  let lastStats = '';
+  const statsTimer = setInterval(() => {
+    const stats = `${peers.size} peers online, ${swarms.size} files shared`;
+    if (stats !== lastStats) log(stats);
+    lastStats = stats;
+  }, 10 * 60_000);
+
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {
@@ -136,6 +158,7 @@ export function startTracker({ port = 8080, host = '0.0.0.0', log = () => {} } =
         stats: () => ({ peers: peers.size, files: swarms.size }),
         close() {
           clearInterval(heartbeat);
+          clearInterval(statsTimer);
           for (const ws of wss.clients) ws.terminate();
           wss.close();
           return new Promise((done) => server.close(() => done()));
@@ -149,11 +172,36 @@ function send(ws, message) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
 }
 
-// Started from the command line: "npm run tracker" (hosting services set the PORT variable).
+// The internet address of a peer. Behind a hosting service's proxy, the real address is the LAST
+// one in the X-Forwarded-For header (the ones before it could be invented by the peer itself).
+function clientAddress(request, trustProxy) {
+  if (trustProxy) {
+    const forwarded = String(request.headers['x-forwarded-for'] ?? '').split(',').map((part) => part.trim()).filter(Boolean);
+    if (forwarded.length) return forwarded.at(-1);
+  }
+  return request.socket.remoteAddress ?? 'unknown';
+}
+
+// Started from the command line: "npm run tracker". Settings come from environment variables:
+//   PORT=8080   HOST=0.0.0.0   TRUST_PROXY=1 (on a hosting service)   MAX_CONNECTIONS_PER_ADDRESS=20
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.PORT) || 8080;
-  startTracker({ port, log: console.log }).catch((err) => {
-    console.error(err.code === 'EADDRINUSE' ? `Port ${port} is already in use. Is a tracker already running?` : err.message);
-    process.exitCode = 1;
-  });
+  startTracker({
+    port,
+    host: process.env.HOST || '0.0.0.0',
+    trustProxy: process.env.TRUST_PROXY === '1',
+    maxPerAddress: Number(process.env.MAX_CONNECTIONS_PER_ADDRESS) || 20,
+    log: (message) => console.log(`[${new Date().toISOString()}] ${message}`),
+  }).then(
+    (tracker) => {
+      // Hosting services send SIGTERM before they restart or update the server: stop cleanly.
+      const stop = () => tracker.close().then(() => process.exit(0));
+      process.once('SIGTERM', stop);
+      process.once('SIGINT', stop);
+    },
+    (err) => {
+      console.error(err.code === 'EADDRINUSE' ? `Port ${port} is already in use. Is a tracker already running?` : err.message);
+      process.exitCode = 1;
+    },
+  );
 }

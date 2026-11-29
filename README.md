@@ -2,7 +2,7 @@
 
 A Chrome extension to share files **directly between browsers, anywhere in the world**. No server stores your files. Every piece is checked, so nobody can slip in a changed or fake file.
 
-> **Version 0.2:** the Chrome extension and the tracker. The old command-line version (v0.1, same network only) is in [`cli/`](cli/).
+> **Version 0.3:** the Chrome extension and the tracker. The old command-line version (v0.1, same network only) is in [`cli/`](cli/).
 
 ## How it works
 
@@ -23,6 +23,8 @@ A Chrome extension to share files **directly between browsers, anywhere in the w
 5. **Check:** every piece, and then the whole file, is checked against the fingerprints. A peer that sends bad data is banned.
 6. **Share again:** after the download, Bob shares the file too. The more people have it, the faster it gets.
 
+If nobody who has the file is online, the download **waits** and keeps trying by itself, even after Chrome restarts. It continues from where it stopped.
+
 ## Install the extension
 
 1. Run `npm install` once in this folder.
@@ -31,7 +33,7 @@ A Chrome extension to share files **directly between browsers, anywhere in the w
 4. Click **Load unpacked** and choose the **`extension`** folder.
 5. Click the puzzle icon 🧩 in the toolbar and pin **p2pshare**.
 
-Click the p2pshare icon to open the popup. The **⤢** button opens it in a big tab, like MetaMask's "expand view".
+Click the p2pshare icon to open the popup. The **⤢** button opens it in a big tab, like MetaMask's "expand view". On the big page, you can drop files anywhere to share them.
 
 ## Try it on one computer
 
@@ -43,11 +45,17 @@ Click the p2pshare icon to open the popup. The **⤢** button opens it in a big 
 3. **Profile 1:** p2pshare → **Share a file** → choose a file → **Copy link**.
 4. **Profile 2:** p2pshare → **Download** → paste the link → **Get file**. Then click **Save**.
 
-## Share with anyone in the world
+## Put the tracker online (to share with anyone in the world)
 
-The extension already works across the internet. The only thing missing is a tracker that everyone can reach. Right now the tracker runs on your PC (`ws://localhost:8080`), so only your own computer can use it.
+The extension already works across the internet. It only needs a tracker that everyone can reach. Right now the tracker runs on your PC (`ws://localhost:8080`), so only your own computer can use it.
 
-To fix that, run `tracker/server.js` on a server that is always online, for example Render, Fly.io, Railway, or any small VPS. Then put its address (`wss://…`) in **Settings → Trackers** on every computer.
+1. Choose a host that keeps a Node.js program running all the time and supports WebSockets. Examples: Render, Fly.io, Railway, or a small VPS.
+2. Connect the host to your GitHub repository and use these settings:
+   - **Build command:** `npm ci --omit=dev`
+   - **Start command:** `npm run tracker`
+   - **Environment variable:** `TRUST_PROXY=1`. The host's proxy then tells the tracker each peer's real address.
+3. The host gives you an address like `https://my-tracker.example.com`. Open it in a browser: it should say *"p2pshare tracker is running"*.
+4. Your tracker address is the same, with `wss://` instead of `https://`. Put it in `extension/config.js` (`DEFAULT_TRACKERS`) and reload the extension. Everyone who installs the extension will then find each other automatically. You can also paste the address in **Settings → Trackers**.
 
 Vercel works well for the project's website. It is not a good home for the tracker: Vercel closes WebSocket connections after a few minutes, and every copy of the server has its own memory, so peers on different copies could not find each other.
 
@@ -64,7 +72,8 @@ Vercel works well for the project's website. It is not a good home for the track
 | A file name like `..\..\Windows\evil.dll` | File names are cleaned before saving |
 | A file name that tries to run code in the extension | Names are only ever shown as plain text, never as HTML |
 | Someone listens to your connection | WebRTC connections are always encrypted |
-| Floods and giant messages | Size limits everywhere; the tracker limits how fast each peer can send |
+| A stranger floods you with connection requests | At most 16 peers download from you at the same time, and one peer can take at most 2 of those places |
+| Floods and giant messages | Size limits everywhere. The tracker limits how fast each peer can send, and allows at most 20 connections per internet address |
 | Files or publishers you know are bad | Your block list: blocked files are never downloaded or shared |
 
 **Honest note:** no system can promise that a file is 100% safe. p2pshare shows you *who* published a file and helps you check it. Only open programs from publishers you trust.
@@ -72,13 +81,13 @@ Vercel works well for the project's website. It is not a good home for the track
 ## Privacy
 
 - **Peers** you connect with see your IP address. That is true for every peer-to-peer app.
-- **The tracker** sees your IP address, the IDs of the files you share, and your time zone (for example `Asia/Tashkent`). The time zone is how it finds peers close to you. It never sees the files themselves.
-- Your peer ID is new every time Chrome starts, and it is not linked to your publisher ID.
+- **The tracker** sees your IP address, the IDs of the files you share, and your time zone (for example `Asia/Tashkent`). The time zone is how it finds peers close to you. It never sees the files themselves, and it does not log addresses.
+- Your peer ID is new for every tracker connection, and it is not linked to your publisher ID.
 
 ## What does not work yet
 
-- **A public tracker:** see "Share with anyone in the world" above.
-- **Very strict networks** (some offices and mobile networks) block direct connections. These need a TURN relay server, which is not set up yet.
+- **A public tracker:** see "Put the tracker online" above.
+- **Very strict networks** (some offices and mobile networks) block direct connections. These need a TURN relay server, which can be added in `extension/config.js` once you have one.
 - **Chrome must be open** for your files to be shared.
 - **It is not in the Chrome Web Store yet:** for now you install it with "Load unpacked".
 
@@ -86,17 +95,20 @@ Vercel works well for the project's website. It is not a good home for the track
 
 ```powershell
 npm install
-npm test                       # 20 tests: extension core, tracker, old CLI
+npm test                          # 23 tests: extension core, tracker, old CLI
 npx playwright install chromium   # only once
-npm run test:e2e               # 2 real browsers send a file to each other over WebRTC
-npm run tracker                # start a tracker on port 8080 (or the PORT variable)
+npm run test:e2e                  # real browsers send files to each other over WebRTC
+npm run tracker                   # start a tracker on port 8080 (or the PORT variable)
 ```
 
 | Folder / file | What it does |
 |---|---|
 | `extension/manifest.json` | Tells Chrome what the extension is and which permissions it needs |
+| `extension/config.js` | Settings to check before you share the extension: default trackers, STUN/TURN servers |
 | `extension/background.js` | Starts the engine |
-| `extension/engine.js` | The engine: a hidden page that keeps the tracker and WebRTC connections, shares and downloads |
+| `extension/engine.js` | The engine: a hidden page that shares and downloads, and keeps track of everything |
+| `extension/net/tracker-client.js` | The connection to a tracker (reconnects by itself) |
+| `extension/net/peer-network.js` | Direct WebRTC connections to other peers |
 | `extension/ui.js`, `popup.html`, `app.html`, `styles.css` | The popup and the big view |
 | `extension/storage.js` | Saves settings (IndexedDB) and file pieces (the browser's private file system) |
 | `extension/lib/` | Code shared with the tests: fingerprints and signatures, manifests, messages, downloading, closest peers, safety |
